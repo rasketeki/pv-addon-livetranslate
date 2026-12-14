@@ -5,85 +5,120 @@ import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.time.Duration
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Flow
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 
-/** Public model weights only: no player audio, text, keys or translation requests. */
-internal class ModelStore(private val directory: File = defaultDirectory()) {
+/**
+ * Downloads public model weights (GET only: no player audio, text or keys) into a shared
+ * folder, with exact size + SHA-256 checks. Interrupted downloads are resumed, a stalled
+ * connection is retried, and a validated file is not re-hashed on every launch.
+ */
+internal class ModelStore(
+    private val directory: File = defaultDirectory(),
+    private val settings: DownloadConfig = DownloadConfig()
+) {
     internal data class Asset(val name: String, val url: String, val size: Long, val sha256: String)
 
     companion object {
         private val locks = ConcurrentHashMap<String, Any>()
-        private const val WHISPER_REVISION = "5359861c739e955e79d9a303bcbc70fb988958b1"
-        val translation = Asset(
-            "translategemma-4b-it.Q4_K_M.gguf",
-            "https://huggingface.co/mradermacher/translategemma-4b-it-GGUF/resolve/d37868f759d2f817a43d28dd80cf9f982ffa62fd/translategemma-4b-it.Q4_K_M.gguf",
-            2489909760L, "81200d03e843d2ec1ece6eeafe7d13cb6e5211e1fcd336ade55790b683a08330"
-        )
-        fun whisper(name: String): Asset? {
-            val (size, hash) = when (name.removeSuffix("-q5_1")) {
-                "tiny" -> 32152673L to "818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7"
-                "base" -> 59707625L to "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898"
-                "small" -> 190085487L to "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb"
-                else -> return null
-            }
-            val fileName = "ggml-${name.removeSuffix("-q5_1")}-q5_1.bin"
-            return Asset(fileName, "https://huggingface.co/ggerganov/whisper.cpp/resolve/$WHISPER_REVISION/$fileName", size, hash)
-        }
-        fun defaultDirectory(): File = File(
-            System.getProperty("livetranslate.models.dir") ?: System.getenv("LIVETRANSLATE_MODELS_DIR")
+
+        /** `-Dlivetranslate.models.dir`, `LIVETRANSLATE_MODELS_DIR`, else `~/.livetranslate`. */
+        fun defaultDirectory(configured: String = ""): File = File(
+            configured.ifBlank { null }
+                ?: System.getProperty("livetranslate.models.dir")?.ifBlank { null }
+                ?: System.getenv("LIVETRANSLATE_MODELS_DIR")?.ifBlank { null }
                 ?: File(System.getProperty("user.home"), ".livetranslate").path
         )
     }
 
-    fun ensure(asset: Asset, status: (String) -> Unit = {}): File {
-        require(asset.name == File(asset.name).name && !asset.name.contains('/') && !asset.name.contains('\\'))
-        val dest = File(directory, asset.name)
+    val root: File get() = directory
+
+    /** Resolves [Asset.name] inside the store, refusing anything that would escape it. */
+    fun fileFor(asset: Asset): File {
+        val name = asset.name.replace('\\', '/')
+        require(name.isNotBlank() && !name.startsWith("/") && !name.contains(':') &&
+            name.split('/').none { it == ".." || it == "." || it.isEmpty() }) { "invalid asset name: ${asset.name}" }
+        val dest = File(directory, name)
+        require(dest.canonicalPath.startsWith(directory.canonicalFile.path + File.separator)) { "asset escapes model dir: ${asset.name}" }
+        return dest
+    }
+
+    /** True if the file is already present and valid (cheap when it was validated before). */
+    fun isReady(asset: Asset): Boolean = runCatching { valid(fileFor(asset), asset) }.getOrDefault(false)
+
+    fun ensure(asset: Asset, sink: NoticeSink = NoticeSink.NONE): File {
+        val dest = fileFor(asset)
+        val label = dest.name
         synchronized(locks.computeIfAbsent(dest.canonicalPath) { Any() }) {
-            directory.mkdirs()
-            // Prevent two Minecraft instances from publishing the same partial file.
-            FileChannel.open(File(directory, "${asset.name}.lock").toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { channel ->
+            dest.parentFile.mkdirs()
+            // Prevents two Minecraft instances from publishing the same partial file.
+            FileChannel.open(File(dest.parentFile, "${dest.name}.lock").toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { channel ->
                 channel.lock().use {
                     if (valid(dest, asset)) return dest
-                    val part = File(directory, "${asset.name}.part")
+                    val part = File(dest.parentFile, "${dest.name}.part")
                     var failure: Exception? = null
-                    for (attempt in 1..3) {
+                    val attempts = settings.attempts.coerceAtLeast(1)
+                    for (attempt in 1..attempts) {
                         if (Thread.currentThread().isInterrupted) throw InterruptedException()
                         try {
-                            Files.deleteIfExists(part.toPath())
-                            check(directory.usableSpace >= asset.size) { "Espaço insuficiente para ${asset.name}." }
-                            status("Baixando modelo ${asset.name} (uma vez; tentativa $attempt/3)…")
-                            download(asset, part, status)
-                            check(valid(part, asset)) { "Modelo incompleto ou checksum inválido: ${asset.name}" }
+                            val have = if (part.isFile && part.length() < asset.size) part.length() else 0L
+                            if (have == 0L) Files.deleteIfExists(part.toPath())
+                            check(dest.parentFile.usableSpace >= asset.size - have) { "not enough disk space for $label" }
+                            sink.notice(Notice.progress("livetranslate.status.download_start", label, attempt, attempts))
+                            download(asset, part, label, sink)
+                            sink.notice(Notice.progress("livetranslate.status.verifying", label))
+                            if (!valid(part, asset, writeMarker = false)) {
+                                Files.deleteIfExists(part.toPath()) // corrupt: next attempt starts over
+                                error("size or checksum mismatch for $label")
+                            }
                             Files.move(part.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                            writeMarker(dest, asset)
                             return dest
                         } catch (e: InterruptedException) {
-                            Files.deleteIfExists(part.toPath())
                             Thread.currentThread().interrupt()
                             throw e
                         } catch (e: Exception) {
                             failure = e
-                            Files.deleteIfExists(part.toPath())
-                            if (attempt < 3) Thread.sleep(attempt * 1000L)
+                            System.err.println("[LiveTranslate] download $label attempt $attempt/$attempts: ${e.message}")
+                            if (attempt < attempts) Thread.sleep(attempt * 2000L)
                         }
                     }
-                    throw IllegalStateException("Não foi possível baixar ${asset.name}: ${failure?.message}", failure)
+                    throw IllegalStateException("cannot download $label: ${failure?.message}", failure)
                 }
             }
         }
     }
 
-    private fun valid(file: File, asset: Asset): Boolean {
+    private fun markerFor(file: File) = File(file.parentFile, "${file.name}.verified")
+
+    private fun markerText(file: File, asset: Asset) = "${asset.sha256}:${file.length()}:${file.lastModified()}"
+
+    private fun writeMarker(file: File, asset: Asset) {
+        runCatching { markerFor(file).writeText(markerText(file, asset)) }
+    }
+
+    private fun valid(file: File, asset: Asset, writeMarker: Boolean = true): Boolean {
         if (!file.isFile || file.length() != asset.size) return false
+        val marker = markerFor(file)
+        if (writeMarker && marker.isFile && runCatching { marker.readText() }.getOrNull() == markerText(file, asset)) return true
+        val ok = sha256(file) == asset.sha256
+        if (ok && writeMarker) writeMarker(file, asset)
+        return ok
+    }
+
+    private fun sha256(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
-        file.inputStream().buffered(1 shl 20).use { input ->
+        file.inputStream().use { input ->
             val buffer = ByteArray(1 shl 20)
             while (true) {
                 if (Thread.currentThread().isInterrupted) throw InterruptedException()
@@ -92,37 +127,94 @@ internal class ModelStore(private val directory: File = defaultDirectory()) {
                 digest.update(buffer, 0, count)
             }
         }
-        return digest.digest().joinToString("") { "%02x".format(it) } == asset.sha256
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    private fun download(asset: Asset, part: File, status: (String) -> Unit) {
-        HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15))
+    /** Downloads into [part], resuming from its current length when the server supports ranges. */
+    private fun download(asset: Asset, part: File, label: String, sink: NoticeSink) {
+        val resumeFrom = if (part.isFile) part.length() else 0L
+        HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(settings.connectTimeoutSeconds.toLong()))
             .followRedirects(HttpClient.Redirect.NORMAL).build().use { http ->
                 val req = HttpRequest.newBuilder(URI.create(asset.url)).GET()
-                    .timeout(Duration.ofMinutes(30)).header("User-Agent", "LiveTranslate/1.0 model-download").build()
-                val future = http.sendAsync(req, HttpResponse.BodyHandlers.ofFile(part.toPath()))
-                val deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(30)
+                    .header("User-Agent", "LiveTranslate/${BuildInfo.VERSION} model-download")
+                    .apply { if (resumeFrom > 0) header("Range", "bytes=$resumeFrom-") }
+                    .build()
+                val opened = java.util.Collections.synchronizedList(mutableListOf<FileChannel>())
+                val handler = HttpResponse.BodyHandler { info ->
+                    when (info.statusCode()) {
+                        206 -> fileSubscriber(part, append = resumeFrom > 0, opened)
+                        200 -> fileSubscriber(part, append = false, opened) // server ignored the range: start over
+                        else -> HttpResponse.BodySubscribers.replacing(null)
+                    }
+                }
+                val future = http.sendAsync(req, handler)
+                val stall = TimeUnit.SECONDS.toNanos(settings.stallTimeoutSeconds.toLong().coerceAtLeast(5))
+                var lastSize = part.length()
+                var lastProgress = System.nanoTime()
                 var lastStep = -1L
                 try {
                     while (true) {
                         try {
                             val response = future.get(1, TimeUnit.SECONDS)
-                            check(response.statusCode() == 200) { "HTTP ${response.statusCode()} ao baixar o modelo." }
-                            status("Modelo ${asset.name} baixado; verificando integridade…")
+                            check(response.statusCode() == 200 || response.statusCode() == 206) {
+                                "HTTP ${response.statusCode()} for $label"
+                            }
                             return
                         } catch (_: TimeoutException) {
-                            check(System.nanoTime() < deadline) { "Tempo limite no download do modelo." }
-                            val percent = (part.length() * 100 / asset.size).coerceAtMost(100)
-                            if (percent / 10 > lastStep) {
-                                lastStep = percent / 10
-                                status("Baixando modelo ${asset.name}: $percent%…")
+                            val size = part.length()
+                            if (size != lastSize) {
+                                lastSize = size
+                                lastProgress = System.nanoTime()
+                            }
+                            check(System.nanoTime() - lastProgress < stall) { "download stalled for $label" }
+                            val percent = (size * 100 / asset.size.coerceAtLeast(1)).coerceIn(0, 100)
+                            if (percent / 5 > lastStep) {
+                                lastStep = percent / 5
+                                sink.notice(Notice.progress("livetranslate.status.downloading", label, percent))
                             }
                         }
                     }
                 } finally {
                     future.cancel(true)
                     http.shutdownNow()
+                    // A cancelled exchange may never complete its subscriber; an open handle
+                    // would keep the .part file locked on Windows.
+                    synchronized(opened) { opened.forEach { runCatching { it.close() } } }
                 }
             }
+    }
+
+    /** Writes the body straight to disk; append mode is used to resume a partial file. */
+    private fun fileSubscriber(part: File, append: Boolean, opened: MutableList<FileChannel>): HttpResponse.BodySubscriber<Void?> {
+        val options = if (append) arrayOf(StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND)
+        else arrayOf(StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)
+        val channel = FileChannel.open(part.toPath(), *options)
+        opened.add(channel)
+        val result = CompletableFuture<Void?>()
+        return object : HttpResponse.BodySubscriber<Void?> {
+            private var subscription: Flow.Subscription? = null
+            override fun getBody() = result
+            override fun onSubscribe(s: Flow.Subscription) {
+                subscription = s
+                s.request(1)
+            }
+            override fun onNext(item: MutableList<ByteBuffer>) {
+                try {
+                    for (b in item) while (b.hasRemaining()) channel.write(b)
+                    subscription?.request(1)
+                } catch (e: Exception) {
+                    subscription?.cancel()
+                    onError(e)
+                }
+            }
+            override fun onError(t: Throwable) {
+                runCatching { channel.close() }
+                result.completeExceptionally(t)
+            }
+            override fun onComplete() {
+                runCatching { channel.close() }
+                result.complete(null)
+            }
+        }
     }
 }

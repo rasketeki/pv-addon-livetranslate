@@ -1,140 +1,167 @@
 package dev.livetranslate
 
-import net.ladenthin.llama.parameters.InferenceParameters
-import net.ladenthin.llama.LlamaModel
-import net.ladenthin.llama.parameters.ModelParameters
-import java.io.File
 import java.util.concurrent.TimeUnit
 
-/** Recognition text stays in the Minecraft process, including during translation. */
+/**
+ * Owns the active translation engine (embedded LLM or an OpenAI-compatible API).
+ * Loading runs on its own thread: the old code loaded (and downloaded 2.5 GB) on the
+ * translation worker itself, so during the first download every translation was silently
+ * dropped instead of showing the original text.
+ */
 class MtClient internal constructor(
-    private val status: (String) -> Unit = {},
-    private val modelFile: () -> File = { ModelStore().ensure(ModelStore.translation, status) },
-    private val engineLoader: (File) -> Engine = { NativeEngine(it) }
+    private val sink: NoticeSink,
+    private val settings: () -> TranslationConfig,
+    private val factory: (Spec) -> Engine
 ) : AutoCloseable {
-    internal interface Engine : AutoCloseable { fun translate(prompt: String): String }
 
-    private class NativeEngine(file: File) : Engine {
-        private val model = LlamaModel(ModelParameters().setModel(file.absolutePath)
-            .setCtxSize(2048).setBatchSize(256).setUbatchSize(128).setParallel(1)
-            .setThreads(Runtime.getRuntime().availableProcessors().coerceIn(1, 6))
-            // Completion uses our explicit Gemma prompt; avoid parsing the model's
-            // specialized structured translation chat template during server init.
-            .setChatTemplate("chatml").setGpuLayers(0).setOffline(true).disableLog())
+    /** [fingerprint] covers the load-time config, so editing livetranslate.json reloads the engine. */
+    data class Spec(val kind: Kind, val model: String, val gpu: Boolean, val fingerprint: String = "") {
+        enum class Kind { EMBEDDED, API }
 
-        override fun translate(prompt: String): String {
-            require(model.encode(prompt).size <= 1700) { "Frase grande demais para o contexto do tradutor." }
-            val params = InferenceParameters(prompt).withTemperature(0f).withNPredict(256)
-                .withStopStrings("<end_of_turn>", "<start_of_turn>").withCachePrompt(true)
-            val output = StringBuilder()
-            var tokens = 0
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(45)
-            model.generate(params).use { generation ->
-                for (piece in generation) {
-                    if (Thread.currentThread().isInterrupted) throw InterruptedException()
-                    check(System.nanoTime() < deadline) { "Tempo limite na tradução local." }
-                    output.append(piece.text)
-                    tokens++
+        val label get() = when (kind) {
+            Kind.EMBEDDED -> "$model (${if (gpu) "GPU" else "CPU"})"
+            Kind.API -> model
+        }
+    }
+
+    /** One translation backend; called from a single worker thread. */
+    internal interface Engine : AutoCloseable {
+        val label: String
+        fun translate(text: String, source: String, target: String): String
+        /** Runs once after loading, so one-time costs (GPU shader compilation) don't hit the first sentence. */
+        fun warmUp() {}
+    }
+
+    private data class Key(val spec: Spec, val text: String, val source: String, val target: String)
+
+    private val stateLock = Any()
+    private val inferenceLock = Any()
+    @Volatile private var desired: Spec? = null
+    @Volatile private var current: Pair<Spec, Engine>? = null
+    @Volatile private var closed = false
+    @Volatile private var failed: Spec? = null
+    private var generation = 0
+    private var loader: Thread? = null
+    private var lastFailureNotice = 0L
+
+    private val cache = object : LinkedHashMap<Key, String>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, String>) = size > settings().cacheSize.coerceAtLeast(0)
+    }
+
+    val isReady: Boolean get() = current?.first?.let { it == desired } == true
+
+    /** Non-blocking: starts loading [spec] in the background unless it is already requested. */
+    fun request(spec: Spec) {
+        synchronized(stateLock) {
+            if (closed || spec == desired) return
+            desired = spec
+            failed = null
+            val gen = ++generation
+            loader?.interrupt()
+            loader = Thread({ load(spec, gen) }, "livetranslate-mt-load").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    /** Tries again if the requested engine failed to load (e.g. after fixing the config or the network). */
+    fun retryFailed() {
+        synchronized(stateLock) {
+            val spec = desired ?: return
+            if (failed != spec) return
+            desired = null
+            request(spec)
+        }
+    }
+
+    private fun stale(gen: Int) = synchronized(stateLock) { closed || gen != generation }
+
+    private fun load(spec: Spec, gen: Int) {
+        var pending: Engine? = null
+        try {
+            sink.notice(Notice.progress("livetranslate.status.mt_loading", spec.label))
+            val created = factory(spec)
+            pending = created
+            if (stale(gen)) return
+            runCatching { created.warmUp() }
+            if (stale(gen)) return
+            var old: Engine? = null
+            synchronized(inferenceLock) {
+                synchronized(stateLock) {
+                    if (closed || gen != generation) return
+                    old = current?.second
+                    current = spec to created
+                    pending = null
                 }
             }
-            check(tokens < 256) { "Tradução incompleta: limite de tokens." }
-            return output.toString()
-        }
-        override fun close() { model.close() }
-    }
-
-    private val cache = object : LinkedHashMap<Triple<String, String, String>, String>(32, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Triple<String, String, String>, String>): Boolean = size > 200
-    }
-    @Volatile private var closed = false
-    @Volatile private var loadingThread: Thread? = null
-    private var engine: Engine? = null
-    private var loadAttempted = false
-    private var lastNotice = 0L
-
-    companion object {
-        internal fun prompt(text: String, source: String, target: String): String {
-            val from = when (source) {
-                "ru" -> "Russian"
-                Languages.AUTO -> "automatically detected language"
-                else -> Languages.displayName(source)
-            }
-            val to = if (target == "pt") "Brazilian Portuguese" else Languages.displayName(target)
-            val code = if (target == "pt") "pt-BR" else target
-            val clean = text.replace(Regex("<(?:bos|eos|start_of_turn|end_of_turn)>"), "")
-            val instruction = "You are a professional $from ($source) to $to ($code) translator. " +
-                "Convey the meaning and nuances of the original text in natural $to. " +
-                "Produce only the translation, without explanations or commentary. " +
-                "Please translate the following $from text into $to:\n\n\n$clean"
-            return "<start_of_turn>user\n$instruction<end_of_turn>\n<start_of_turn>model\n"
-        }
-    }
-
-    /** Called on the MT worker; download and native model loading never run on the game thread. */
-    @Synchronized
-    fun warmUp() {
-        if (closed || engine != null || loadAttempted) return
-        loadAttempted = true
-        loadingThread = Thread.currentThread()
-        try {
-            val file = modelFile()
-            if (closed) return
-            status("Carregando tradutor dentro do mod…")
-            val loaded = engineLoader(file)
-            if (closed) loaded.close() else {
-                engine = loaded
-                status("Tradutor do mod pronto: russo → português (local).")
-            }
-        } catch (e: InterruptedException) {
+            old?.let { runCatching { it.close() } }
+            sink.notice(Notice.info("livetranslate.status.mt_ready", created.label))
+        } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
-        } catch (e: Exception) {
-            reportFailure(e.message ?: e.javaClass.simpleName)
-        } catch (e: LinkageError) {
-            reportFailure("Biblioteca nativa incompatível: ${e.message}")
-        } finally { loadingThread = null }
+        } catch (t: Throwable) { // includes UnsatisfiedLinkError from the native runtime
+            if (stale(gen)) return
+            failed = spec
+            reportFailure(t)
+        } finally {
+            pending?.let { runCatching { it.close() } }
+        }
     }
 
-    @Synchronized
-    fun translate(text: String, source: String, targetLang: String): String? {
+    /**
+     * Translates [text]; returns null if the engine is not ready or failed (the caller shows the
+     * original). The text never goes to any other provider than the one selected.
+     */
+    fun translate(text: String, source: String, target: String): String? {
         val clean = text.trim()
         if (closed || clean.isEmpty()) return null
-        if (source != Languages.AUTO && source == targetLang) return clean
-        val key = Triple(clean, source, targetLang)
-        cache[key]?.let { return it }
-        val local = engine ?: return null
-        return try {
-            val result = local.translate(prompt(clean, source, targetLang)).trim()
-            check(result.isNotBlank() && result.length <= clean.length * 4 + 100 && !result.contains("<start_of_turn>")) {
-                "Resposta local inválida."
+        if (source != Languages.AUTO && source == target) return clean
+        synchronized(inferenceLock) {
+            val (spec, engine) = current ?: return null
+            if (spec != desired) return null
+            val key = Key(spec, clean, source, target)
+            cache[key]?.let { return it }
+            return try {
+                val cfg = settings()
+                val stops = cfg.embedded.stop + cfg.embedded.reservedTokens
+                val result = TranslationPrompt.clean(engine.translate(clean, source, target), clean, stops, cfg.maxOutputRatio)
+                cache[key] = result
+                result
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                null
+            } catch (t: Throwable) {
+                reportFailure(t)
+                null
             }
-            cache[key] = result
-            result
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-            null
-        } catch (e: Exception) {
-            reportFailure(e.message ?: e.javaClass.simpleName)
-            null
         }
     }
 
-    private fun reportFailure(reason: String) {
+    private fun reportFailure(t: Throwable) {
+        val reason = (t.message ?: t.javaClass.simpleName).lineSequence().first()
+        System.err.println("[LiveTranslate] translator: $reason")
         val now = System.nanoTime()
-        if (lastNotice == 0L || now - lastNotice >= TimeUnit.SECONDS.toNanos(30)) {
-            lastNotice = now
-            status("Tradutor indisponível; mostrando [original]. Reinicie para tentar novamente. Veja o log.")
-            System.err.println("[LiveTranslate] embedded translator: $reason")
+        synchronized(stateLock) {
+            if (lastFailureNotice != 0L && now - lastFailureNotice < TimeUnit.SECONDS.toNanos(30)) return
+            lastFailureNotice = now
         }
+        sink.notice(Notice.warning("livetranslate.status.mt_failed", reason))
     }
 
     override fun close() {
-        closed = true
-        loadingThread?.interrupt()
-        // Native inference must release its handle before close; never wait on the render thread.
-        Thread({ synchronized(this) {
-            engine?.close()
-            engine = null
-            cache.clear()
-        } }, "livetranslate-mt-close").apply { isDaemon = true }.start()
+        synchronized(stateLock) {
+            if (closed) return
+            closed = true
+            generation++
+            loader?.interrupt()
+        }
+        // Native inference must release its handle first; never wait on the render thread.
+        Thread({
+            synchronized(inferenceLock) {
+                current?.second?.let { runCatching { it.close() } }
+                current = null
+                cache.clear()
+            }
+        }, "livetranslate-mt-close").apply { isDaemon = true }.start()
     }
 }

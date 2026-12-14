@@ -3,7 +3,7 @@
   "id": "pv-addon-livetranslate",
   "version": "${version}",
   "name": "Plasmo Voice Live Translate",
-  "description": "Embedded local voice translation, defaulting to Russian to Portuguese. Whisper.cpp and TranslateGemma run inside Minecraft. Models download automatically once; no external programs or cloud inference.",
+  "description": "Live voice-chat translation for Plasmo Voice, tuned for Russian to Portuguese. GigaAM (Russian) or Whisper recognize speech and an LLM translates it, inside Minecraft (optionally on the GPU) or through an OpenAI-compatible API such as Ollama. Models download automatically once.",
   "authors": ["rasketeki"],
   "license": "MIT",
   "environment": "client",

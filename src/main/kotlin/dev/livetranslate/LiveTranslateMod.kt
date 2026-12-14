@@ -7,7 +7,7 @@ import su.plo.voice.api.client.PlasmoVoiceClient
 /**
  * Client entrypoint (Kotlin adapter): hands our add-on to Plasmo Voice's
  * client loader. The add-on transcribes + translates voice chat and prints
- * each line to the Minecraft chat (client-side only).
+ * each line to the Minecraft chat and/or speech balloons (client-side only).
  */
 object LiveTranslateMod : ClientModInitializer {
 
@@ -16,11 +16,15 @@ object LiveTranslateMod : ClientModInitializer {
     override fun onInitializeClient() {
         PlasmoVoiceClient.getAddonsLoader().load(addon)
 
-        // Register client tick event to clean up expired speech balloons
+        // Expire speech balloons (rendering is handled by AvatarRendererMixin) and show
+        // status messages that arrived before a world was loaded.
         ClientTickEvents.END_CLIENT_TICK.register {
             BalloonManager.tick()
+            addon.flushNotices()
         }
-
-        // Speech balloon rendering is handled by AvatarRendererMixin
     }
+
+    /** Vertical gap between balloon lines (from config), used by the mixin. */
+    @JvmStatic
+    fun balloonLineSpacing(): Float = addon.balloonLineSpacing()
 }

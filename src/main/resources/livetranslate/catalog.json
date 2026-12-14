@@ -1,0 +1,129 @@
+{
+  "//": "Downloadable files, pinned to exact revisions, sizes and SHA-256. Override or extend with 'catalogFile' in config/livetranslate.json.",
+  "speech": {
+    "gigaam-v4-e2e-ctc": {
+      "label": "GigaAM v4 E2E CTC (Russian, punctuation, INT8)",
+      "license": "MIT",
+      "source": "https://huggingface.co/istupakov/gigaam-v4-onnx (ai-sage/GigaAM-v4)",
+      "languages": ["ru"],
+      "files": {
+        "model": {
+          "name": "gigaam-v4/v4_ctc.int8.onnx",
+          "url": "https://huggingface.co/istupakov/gigaam-v4-onnx/resolve/fd46e027c4be9f94f56d2aa53443aacf7dad340d/v4_ctc.int8.onnx",
+          "size": 247197219,
+          "sha256": "0baf443323183ebd8570fdf22c2221820dd37a2d4f2e22cd44ba53c35ea7479a"
+        },
+        "vocab": {
+          "name": "gigaam-v4/v4_ctc_e2e_vocab.txt",
+          "url": "https://huggingface.co/istupakov/gigaam-v4-onnx/resolve/fd46e027c4be9f94f56d2aa53443aacf7dad340d/v4_ctc_e2e_vocab.txt",
+          "size": 843,
+          "sha256": "c6a37fab667d53c37e66835c90083808daa116c3993c5e93ce518b5a3896de6e"
+        }
+      }
+    }
+  },
+  "whisper": {
+    "tiny": {
+      "label": "Whisper Tiny (q5_1)",
+      "license": "MIT",
+      "files": {
+        "model": {
+          "name": "ggml-tiny-q5_1.bin",
+          "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny-q5_1.bin",
+          "size": 32152673,
+          "sha256": "818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7"
+        }
+      }
+    },
+    "base": {
+      "label": "Whisper Base (q5_1)",
+      "license": "MIT",
+      "files": {
+        "model": {
+          "name": "ggml-base-q5_1.bin",
+          "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base-q5_1.bin",
+          "size": 59707625,
+          "sha256": "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898"
+        }
+      }
+    },
+    "small": {
+      "label": "Whisper Small (q5_1)",
+      "license": "MIT",
+      "files": {
+        "model": {
+          "name": "ggml-small-q5_1.bin",
+          "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small-q5_1.bin",
+          "size": 190085487,
+          "sha256": "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb"
+        }
+      }
+    },
+    "large-v3-turbo": {
+      "label": "Whisper Large v3 Turbo (q5_0)",
+      "license": "MIT",
+      "files": {
+        "model": {
+          "name": "ggml-large-v3-turbo-q5_0.bin",
+          "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo-q5_0.bin",
+          "size": 574041195,
+          "sha256": "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2"
+        }
+      }
+    }
+  },
+  "translation": {
+    "translategemma-4b": {
+      "label": "TranslateGemma 4B (Q4_K_M)",
+      "license": "Gemma Terms of Use",
+      "source": "https://huggingface.co/google/translategemma-4b-it",
+      "files": {
+        "model": {
+          "name": "translategemma-4b-it.Q4_K_M.gguf",
+          "url": "https://huggingface.co/mradermacher/translategemma-4b-it-GGUF/resolve/d37868f759d2f817a43d28dd80cf9f982ffa62fd/translategemma-4b-it.Q4_K_M.gguf",
+          "size": 2489909760,
+          "sha256": "81200d03e843d2ec1ece6eeafe7d13cb6e5211e1fcd336ade55790b683a08330"
+        }
+      }
+    },
+    "translategemma-4b-q8": {
+      "label": "TranslateGemma 4B (Q8_0, higher quality, needs ~4.5 GB VRAM)",
+      "license": "Gemma Terms of Use",
+      "source": "https://huggingface.co/google/translategemma-4b-it",
+      "files": {
+        "model": {
+          "name": "translategemma-4b-it.Q8_0.gguf",
+          "url": "https://huggingface.co/mradermacher/translategemma-4b-it-GGUF/resolve/d37868f759d2f817a43d28dd80cf9f982ffa62fd/translategemma-4b-it.Q8_0.gguf",
+          "size": 4130417920,
+          "sha256": "f5006ddf207becaace1668113a61b31cf8b2e03f0f0baa0d1ca37eb8371d4bc1"
+        }
+      }
+    }
+  },
+  "natives": {
+    "llama-5.1.0-vulkan-windows-x86_64": {
+      "label": "Vulkan",
+      "entry": "net/ladenthin/llama/Windows/x86_64/jllama.dll",
+      "files": {
+        "jar": {
+          "name": "natives/llama-5.1.0-vulkan-windows-x86-64.jar",
+          "url": "https://repo1.maven.org/maven2/net/ladenthin/llama/5.1.0/llama-5.1.0-vulkan-windows-x86-64.jar",
+          "size": 24150336,
+          "sha256": "8e50f560388acdfe6962248e4dd230a260768e7930ccbf0a0c987aa96156523d"
+        }
+      }
+    },
+    "llama-5.1.0-vulkan-linux-x86_64": {
+      "label": "Vulkan",
+      "entry": "net/ladenthin/llama/Linux/x86_64/libjllama.so",
+      "files": {
+        "jar": {
+          "name": "natives/llama-5.1.0-vulkan-linux-x86-64.jar",
+          "url": "https://repo1.maven.org/maven2/net/ladenthin/llama/5.1.0/llama-5.1.0-vulkan-linux-x86-64.jar",
+          "size": 23288501,
+          "sha256": "220c460c37e7df76fc82ee86d8795356af8421842bc579d4848c8cbc8c309c6b"
+        }
+      }
+    }
+  }
+}

@@ -2,18 +2,21 @@ package dev.livetranslate.mixin;
 
 import com.mojang.blaze3d.vertex.PoseStack;
 import dev.livetranslate.BalloonManager;
-import net.minecraft.ChatFormatting;
+import dev.livetranslate.LiveTranslateMod;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.SubmitNodeCollector;
 import net.minecraft.client.renderer.entity.player.AvatarRenderer;
 import net.minecraft.client.renderer.entity.state.AvatarRenderState;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.network.chat.Component;
+import net.minecraft.world.entity.Entity;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-import java.util.LinkedList;
+import java.util.List;
+import java.util.UUID;
 
 /**
  * Hooks into AvatarRenderer.submitNameDisplay to render speech balloons
@@ -36,59 +39,35 @@ public class AvatarRendererMixin {
     ) {
         if (state.nameTag == null) return;
 
-        String nameTagText = state.nameTag.getString();
+        // Identify the speaker by UUID (render state only carries the entity id).
+        Minecraft mc = Minecraft.getInstance();
+        Entity entity = mc.level != null ? mc.level.getEntity(state.id) : null;
+        UUID uuid = entity != null ? entity.getUUID() : null;
 
-        LinkedList<BalloonManager.Balloon> balloons = BalloonManager.INSTANCE.getBalloonsForNameTag(nameTagText);
-        if (balloons == null || balloons.isEmpty()) return;
+        List<BalloonManager.Balloon> balloons = BalloonManager.balloonsFor(uuid, state.nameTag.getString());
+        if (balloons.isEmpty()) return;
 
+        float lineStep = LiveTranslateMod.balloonLineSpacing();
         poseStack.pushPose();
+        // Start one line above the name tag (and above the "below name" score, if any).
+        poseStack.translate(0.0f, state.scoreText != null ? lineStep * 2 : lineStep, 0.0f);
 
-        // Offset above the existing name tag.
-        // submitNameTag uses nameTagAttachment which already positions at the
-        // nametag height. We need to push UP (positive Y in model space) by
-        // enough to clear the nametag text. Each text line at scale 0.025 is
-        // about 0.25 units tall; start one line above the nametag.
-        float lineStep = 0.35f;
-        poseStack.translate(0.0f, lineStep, 0.0f);
-
-        // Fetch light coordinate from the EntityRenderState base fields
-        int light = state.lightCoords;
-
-        synchronized (balloons) {
-            for (int i = balloons.size() - 1; i >= 0; i--) {
-                BalloonManager.Balloon balloon = balloons.get(i);
-
-                ChatFormatting color = balloonColor(balloon.getColor());
-                Component text = Component.literal(balloon.getMessage()).withStyle(color);
-
-                collector.submitNameTag(
-                        poseStack,
-                        state.nameTagAttachment,
-                        light,
-                        text,
-                        !state.isDiscrete,      // show background when not sneaking
-                        0,                       // no outline color
-                        cameraRenderState
-                );
-
-                // Move up for the next balloon
-                poseStack.translate(0.0f, lineStep, 0.0f);
-            }
+        // The list is newest first: draw the oldest line nearest the name tag, moving upwards,
+        // so the latest message is on top and wrapped lines read top to bottom.
+        for (int i = balloons.size() - 1; i >= 0; i--) {
+            BalloonManager.Balloon balloon = balloons.get(i);
+            Component text = Component.literal(balloon.getMessage()).withStyle(balloon.getColor());
+            collector.submitNameTag(
+                    poseStack,
+                    state.nameTagAttachment,
+                    state.lightCoords,
+                    text,
+                    !state.isDiscrete,      // show background when not sneaking
+                    0,                       // no outline color
+                    cameraRenderState
+            );
+            poseStack.translate(0.0f, lineStep, 0.0f);
         }
-
         poseStack.popPose();
-    }
-
-    /** Maps balloon color names to ChatFormatting. */
-    private static ChatFormatting balloonColor(String name) {
-        return switch (name) {
-            case "light_blue", "aqua" -> ChatFormatting.AQUA;
-            case "yellow"            -> ChatFormatting.YELLOW;
-            case "green"             -> ChatFormatting.GREEN;
-            case "red"               -> ChatFormatting.RED;
-            case "gold"              -> ChatFormatting.GOLD;
-            case "white"             -> ChatFormatting.WHITE;
-            default                  -> ChatFormatting.AQUA;
-        };
     }
 }
